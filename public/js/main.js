@@ -127,6 +127,7 @@ async function initiateCall() {
     }
 
     const joinBtn = document.getElementById('joinBtn');
+    const joinLabel = joinBtn.innerText;
     joinBtn.disabled = true;
     joinBtn.innerText = "Connecting…";
 
@@ -149,7 +150,17 @@ async function initiateCall() {
             joinBtn.innerText = 'Start listening';
             return;
         }
-        if (!tokenRes.ok) {
+        if (tokenRes.status === 429) {
+            // Too many wrong passwords (or requests) from this network; the server says how long to wait
+            const { retryAfter } = await tokenRes.json().catch(() => ({}));
+            const minutes = Math.max(1, Math.ceil((Number(retryAfter) || 60) / 60));
+            showGateError(`Too many attempts from your network. Try again in ${minutes} minute${minutes === 1 ? '' : 's'}.`);
+            joinBtn.disabled = false;
+            joinBtn.innerText = joinLabel;
+            return;
+        }
+        // A wrong password (401) carries its reason, handled below
+        if (!tokenRes.ok && tokenRes.status !== 401) {
             throw new Error('TOKEN_REQUEST_FAILED');
         }
 

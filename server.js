@@ -16,6 +16,9 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const server = http.createServer(app);
 const PORT = process.env.PORT || 3000;
+// Behind a reverse proxy, set TRUST_PROXY to its address or network (e.g. 172.16.0.0/12 for a
+// Docker network) so the password limits below see each client's own address.
+app.set('trust proxy', process.env.TRUST_PROXY || 'loopback');
 
 // Environment credentials
 const LIVEKIT_URL = process.env.LIVEKIT_URL || 'ws://127.0.0.1:7880';
@@ -183,9 +186,95 @@ app.use('/vendor/tasks-vision/wasm', express.static(path.join(tasksVisionDir, 'w
     setHeaders(res) { res.setHeader('Cache-Control', 'no-cache'); }
 }));
 
-// Hash helper
-function hashPassword(pass) {
-    return crypto.createHash('sha256').update(pass).digest('hex');
+// ---------- Room passwords ----------
+// scrypt with a random salt per room, stored as "scrypt$N$r$p$salt$hash". Each check costs about
+// 32 MB and some 50 ms, so a stolen database cannot be searched quickly, and runs off the main
+// thread. Rooms from before this change have an unsalted SHA-256 hash; it still works and is
+// replaced on the next correct password (inactive rooms are purged after 7 days anyway).
+const SCRYPT = { N: 2 ** 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 };
+const MAX_PASSWORD_CHARS = 1024;
+
+function scrypt(password, salt, params) {
+    return new Promise((resolve, reject) => crypto.scrypt(password, salt, 32, params, (err, key) => err ? reject(err) : resolve(key)));
+}
+
+async function hashPassword(password) {
+    const salt = crypto.randomBytes(16);
+    const key = await scrypt(password, salt, SCRYPT);
+    return ['scrypt', SCRYPT.N, SCRYPT.r, SCRYPT.p, salt.toString('base64url'), key.toString('base64url')].join('$');
+}
+
+/** { ok, legacy }: whether the password matches, and whether the stored hash is the old kind. */
+async function checkPassword(password, stored) {
+    const parts = String(stored).split('$');
+    if (parts[0] === 'scrypt' && parts.length === 6) {
+        const [, N, r, p, salt, hash] = parts;
+        const expected = Buffer.from(hash, 'base64url');
+        const key = await scrypt(password, Buffer.from(salt, 'base64url'), { N: Number(N), r: Number(r), p: Number(p), maxmem: SCRYPT.maxmem });
+        return { ok: expected.length === key.length && crypto.timingSafeEqual(key, expected), legacy: false };
+    }
+    const sha = crypto.createHash('sha256').update(password).digest();
+    const expected = Buffer.from(String(stored), 'hex');
+    return { ok: expected.length === sha.length && crypto.timingSafeEqual(sha, expected), legacy: true };
+}
+
+// ---------- Limits on guessing ----------
+// Per client: 10 wrong passwords in 15 minutes, after that no password is checked for the rest
+// of the window, right or wrong. And 60 token requests a minute, which caps the hashing work
+// one client can cause. A client is an IPv4 address or an IPv6 /64 (one household or server).
+class Limit {
+    constructor(max, windowMs) {
+        this.max = max;
+        this.windowMs = windowMs;
+        this.buckets = new Map();
+    }
+    entry(key, now = Date.now()) {
+        const e = this.buckets.get(key);
+        if (e && now - e.start < this.windowMs) return e;
+        this.buckets.delete(key);
+        return null;
+    }
+    /** Seconds until the client may try again, or 0 if it may now. */
+    retryAfter(key) {
+        const e = this.entry(key);
+        return e && e.count >= this.max ? Math.ceil((e.start + this.windowMs - Date.now()) / 1000) : 0;
+    }
+    count(key) {
+        const now = Date.now();
+        const e = this.entry(key, now);
+        if (e) { e.count++; return; }
+        if (this.buckets.size >= 50_000) {
+            for (const [k, v] of this.buckets) if (now - v.start >= this.windowMs) this.buckets.delete(k);
+        }
+        // A full table counts as over the limit for new clients instead of growing without end.
+        this.buckets.set(key, { start: now, count: this.buckets.size >= 50_000 ? this.max : 1 });
+    }
+}
+const wrongPasswords = new Limit(10, 15 * 60 * 1000);
+const tokenRequests = new Limit(60, 60 * 1000);
+
+function clientKey(req) {
+    const ip = String(req.ip || '').replace(/^::ffff:/, '').replace(/%.*$/, '');
+    if (!ip.includes(':')) return ip;
+    const [head, tail = ''] = ip.split('::');
+    const h = head ? head.split(':') : [];
+    const t = tail ? tail.split(':') : [];
+    const full = [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t];
+    return `${full.slice(0, 4).map(x => x.padStart(4, '0')).join(':')}::/64`;
+}
+
+// Behind a proxy that is not trusted, every client has the proxy's address and shares its limits:
+// one person guessing would lock everyone out of protected rooms. Say so once.
+let warnedProxy = false;
+function warnUntrustedProxy(req) {
+    if (warnedProxy || !req.headers['x-forwarded-for'] || req.ip !== req.socket.remoteAddress) return;
+    warnedProxy = true;
+    console.warn(`[Limits] Requests arrive through a proxy at ${req.ip} that is not trusted, so all clients share one password limit. Set TRUST_PROXY to its address or network.`);
+}
+
+function tooMany(res, seconds) {
+    res.setHeader('Retry-After', String(seconds));
+    return res.status(429).json({ error: 'TOO_MANY_ATTEMPTS', retryAfter: seconds });
 }
 
 function cleanRoomName(name) {
@@ -335,27 +424,48 @@ app.post('/api/token', async (req, res) => {
         }
         const now = Date.now();
 
-        const existingRoom = db.prepare('SELECT * FROM rooms WHERE name = ?').get(cleanRoom);
+        const client = clientKey(req);
+        warnUntrustedProxy(req);
+        if (tokenRequests.retryAfter(client)) return tooMany(res, tokenRequests.retryAfter(client));
+        tokenRequests.count(client);
+        if (password !== undefined && (typeof password !== 'string' || password.length > MAX_PASSWORD_CHARS)) {
+            return res.status(400).json({ error: 'Invalid password' });
+        }
 
-        if (existingRoom && existingRoom.password_hash) {
-            if (!password) {
-                return res.json({ requiresPassword: true });
-            }
-            if (hashPassword(password) !== existingRoom.password_hash) {
-                return res.status(401).json({ error: 'Incorrect Password' });
-            }
-            db.prepare('UPDATE rooms SET updated_at = ? WHERE name = ?').run(now, cleanRoom);
-        } else if (!existingRoom) {
-            const passwordHash = password ? hashPassword(password) : null;
-            db.prepare('INSERT INTO rooms (name, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?)').run(
+        let existingRoom = db.prepare('SELECT * FROM rooms WHERE name = ?').get(cleanRoom);
+        if (!existingRoom) {
+            // Hashing takes a moment; someone may create the same room meanwhile. Then theirs counts.
+            const passwordHash = password ? await hashPassword(password) : null;
+            const created = db.prepare('INSERT OR IGNORE INTO rooms (name, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?)').run(
                 cleanRoom,
                 passwordHash,
                 now,
                 now
             );
-            // Track all-time channel count (rooms table is purged after 7 days)
-            db.prepare('INSERT OR IGNORE INTO channels_alltime (name, created_at) VALUES (?, ?)').run(cleanRoom, now);
-        } else {
+            if (created.changes) {
+                // Track all-time channel count (rooms table is purged after 7 days)
+                db.prepare('INSERT OR IGNORE INTO channels_alltime (name, created_at) VALUES (?, ?)').run(cleanRoom, now);
+            } else {
+                existingRoom = db.prepare('SELECT * FROM rooms WHERE name = ?').get(cleanRoom);
+            }
+        }
+
+        if (existingRoom && existingRoom.password_hash) {
+            if (!password) {
+                return res.json({ requiresPassword: true });
+            }
+            const wait = wrongPasswords.retryAfter(client);
+            if (wait) return tooMany(res, wait);
+            const { ok, legacy } = await checkPassword(password, existingRoom.password_hash);
+            if (!ok) {
+                wrongPasswords.count(client);
+                return res.status(401).json({ error: 'Incorrect Password' });
+            }
+            if (legacy) {
+                db.prepare('UPDATE rooms SET password_hash = ? WHERE name = ?').run(await hashPassword(password), cleanRoom);
+            }
+        }
+        if (existingRoom) {
             db.prepare('UPDATE rooms SET updated_at = ? WHERE name = ?').run(now, cleanRoom);
         }
 

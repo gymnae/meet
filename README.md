@@ -28,6 +28,7 @@ LIVEKIT_API_SECRET=your_api_secret
 LIVEKIT_HTTP_URL=https://livekit.example.com   # optional, derived from LIVEKIT_URL
 PORT=3000
 DATA_DIR=./data
+TRUST_PROXY=172.16.0.0/12                      # your reverse proxy's address or network, see below
 ```
 
 ```bash
@@ -44,11 +45,11 @@ docker run -d --name schnackn --restart unless-stopped -p 3000:3000 \
 
 The container runs as UID/GID `10001`, so the data directory must be writable by that user.
 
-In production, serve the app over HTTPS and LiveKit over WSS: browsers only allow camera and mic access on secure pages. For strict corporate networks, put LiveKit signalling on `wss://` port 443 and enable TURN over TLS on 443 (`turn.tls_port`). TURN does not replace the WSS signalling connection.
+In production, serve the app over HTTPS and LiveKit over WSS: browsers only allow camera and mic access on secure pages. Behind a reverse proxy, set `TRUST_PROXY` to the proxy's address or network (default: `loopback`). Wrong room passwords are limited per client address, so without it everyone shares the proxy's address and one person guessing locks everyone out of protected rooms; the server logs a warning when that happens. Don't set it to `true` if the port is reachable without the proxy. For strict corporate networks, put LiveKit signalling on `wss://` port 443 and enable TURN over TLS on 443 (`turn.tls_port`). TURN does not replace the WSS signalling connection.
 
 ## Data
 
-Chat, files and polls are removed about 2 minutes after the room empties, and after 24 hours at the latest. With disappearing messages on, chat goes after 1 minute and files after 10. Room records expire after 7 days of inactivity. Everything lives in SQLite under `DATA_DIR`. Your own background pictures never leave your browser.
+Chat, files and polls are removed about 2 minutes after the room empties, and after 24 hours at the latest. With disappearing messages on, chat goes after 1 minute and files after 10. Room records expire after 7 days of inactivity. Room passwords are stored as salted scrypt hashes. Everything lives in SQLite under `DATA_DIR`. Your own background pictures never leave your browser.
 
 ## Acknowledgement
 
