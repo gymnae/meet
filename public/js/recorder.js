@@ -287,9 +287,11 @@ async function handleRecordingStopped(recorder, chunks, startTime) {
             const roomName = AppState.activeRoom.name;
             const sender = localStorage.getItem('portal_username') || 'You';
 
+            // The room key goes first: the server checks it before it accepts the file.
             const formData = new FormData();
-            formData.append('file', blob, filename);
+            formData.append('roomKey', AppState.roomKey);
             formData.append('sender', `${sender} (🎥 ${durationSec}s recording)`);
+            formData.append('file', blob, filename);
 
             const res = await fetch(`/api/rooms/${encodeURIComponent(roomName)}/upload`, {
                 method: 'POST',

@@ -171,7 +171,7 @@ async function prepareAudienceLink() {
     body.hidden = true;
     const loading = document.getElementById('shareAudienceLoading');
     loading.hidden = false;
-    audienceRequest = postJson(`/api/rooms/${encodeURIComponent(AppState.roomName)}/audience-link`, { password: AppState.roomPassword });
+    audienceRequest = postJson(`/api/rooms/${encodeURIComponent(AppState.roomName)}/audience-link`, { roomKey: AppState.roomKey });
     try {
         const res = await audienceRequest;
         const data = await res.json().catch(() => ({}));

@@ -119,12 +119,6 @@ db.exec(`
     );
 `);
 
-// Multer 200MB file limit
-const upload = multer({
-    dest: uploadDir,
-    limits: { fileSize: 200 * 1024 * 1024 }
-});
-
 app.use(compression());
 // The client sends JSON as text/plain to avoid CORS preflights (see public/js/api.js).
 app.use(express.json({ type: ['application/json', 'text/plain'] }));
@@ -209,6 +203,43 @@ const MAX_KEEP_MS = 24 * 60 * 60 * 1000;
 
 function isDisappearing(roomName) {
     return !!db.prepare('SELECT disappearing FROM rooms WHERE name = ?').get(roomName)?.disappearing;
+}
+
+// Room keys. /api/token checks the room password once and hands out a key for the room; every
+// room endpoint (chat, files, polls, settings) asks for it. Without it, knowing a room's name was
+// enough to read and post in a password-protected room. The key is signed, not stored: an HMAC
+// over the room name, the room's creation time and an expiry. A room that is purged and created
+// again under the same name gets new keys. It travels in the request body, never in a URL (logs)
+// or a cookie (the API stays free of ambient credentials, see the CORS note above).
+const ROOM_KEY_TTL_MS = MAX_KEEP_MS;
+const ROOM_KEY_SECRET = crypto.createHmac('sha256', LIVEKIT_API_SECRET).update('schnackn-room-key-v1').digest();
+
+function roomKeySignature(room, expires) {
+    return crypto.createHmac('sha256', ROOM_KEY_SECRET).update(`${room.name}|${room.created_at}|${expires}`).digest('base64url');
+}
+
+function issueRoomKey(room) {
+    const expires = Date.now() + ROOM_KEY_TTL_MS;
+    return `${expires}.${roomKeySignature(room, expires)}`;
+}
+
+/** The room, if roomKey is a valid key for it; otherwise null. */
+function roomForKey(roomName, roomKey) {
+    const [expiresText, signature] = String(roomKey || '').split('.');
+    const expires = Number(expiresText);
+    if (!signature || !Number.isSafeInteger(expires) || expires < Date.now()) return null;
+    const room = db.prepare('SELECT * FROM rooms WHERE name = ?').get(roomName);
+    if (!room) return null;
+    const expected = Buffer.from(roomKeySignature(room, expires));
+    const given = Buffer.from(signature);
+    return given.length === expected.length && crypto.timingSafeEqual(given, expected) ? room : null;
+}
+
+/** Answers 401 and returns null unless the request carries a valid key for the room. */
+function requireRoom(req, res, roomName) {
+    const room = roomForKey(roomName, req.body?.roomKey);
+    if (!room) res.status(401).json({ error: 'ROOM_KEY_INVALID' });
+    return room;
 }
 
 const MAX_MESSAGE_CHARS = 4000;
@@ -351,7 +382,14 @@ app.post('/api/token', async (req, res) => {
 
         // Tells the client whether a password belongs in the links it shares.
         const isProtected = !!(existingRoom ? existingRoom.password_hash : password);
-        res.json({ token: jwtToken, serverUrl: LIVEKIT_URL, protected: isProtected, disappearing: isDisappearing(cleanRoom) });
+        const room = db.prepare('SELECT * FROM rooms WHERE name = ?').get(cleanRoom);
+        res.json({
+            token: jwtToken,
+            serverUrl: LIVEKIT_URL,
+            roomKey: issueRoomKey(room),
+            protected: isProtected,
+            disappearing: isDisappearing(cleanRoom)
+        });
     } catch (err) {
         console.error('[Token Generation Error]', err);
         res.status(500).json({ error: 'Failed to generate connection token' });
@@ -359,16 +397,11 @@ app.post('/api/token', async (req, res) => {
 });
 
 // Audience link: returns the room's audience id, creating it on first use.
-// Same check as joining, so only people who may enter the room can hand out listen-only access.
+// Only people in the room (with its key) can hand out listen-only access.
 app.post('/api/rooms/:roomName/audience-link', (req, res) => {
     const roomName = cleanRoomName(req.params.roomName);
-    const room = db.prepare('SELECT * FROM rooms WHERE name = ?').get(roomName);
-    if (!room) {
-        return res.status(404).json({ error: 'Room not found' });
-    }
-    if (room.password_hash && hashPassword(String(req.body?.password || '')) !== room.password_hash) {
-        return res.status(401).json({ error: 'Incorrect Password' });
-    }
+    const room = requireRoom(req, res, roomName);
+    if (!room) return;
 
     let audienceId = room.audience_id;
     if (!audienceId) {
@@ -378,9 +411,11 @@ app.post('/api/rooms/:roomName/audience-link', (req, res) => {
     res.json({ audienceId });
 });
 
-// Room sync for people who join: the chat, files and polls still there
-app.get('/api/rooms/:roomName/sync', (req, res) => {
+// Room sync for people who join: the chat, files and polls still there.
+// A POST, so the room key stays out of URLs.
+app.post('/api/rooms/:roomName/sync', (req, res) => {
     const roomName = cleanRoomName(req.params.roomName);
+    if (!requireRoom(req, res, roomName)) return;
     const now = Date.now();
     const disappearing = isDisappearing(roomName);
     const chatSince = disappearing ? now - CHAT_TTL_MS : 0;
@@ -388,22 +423,16 @@ app.get('/api/rooms/:roomName/sync', (req, res) => {
 
     const messages = db.prepare('SELECT id, room_name, sender, text, created_at FROM messages WHERE room_name = ? AND created_at >= ? ORDER BY created_at ASC').all(roomName, chatSince);
     const files = db.prepare('SELECT id, room_name, sender, original_name, size, created_at FROM files WHERE room_name = ? AND created_at >= ? ORDER BY created_at ASC').all(roomName, filesSince);
-    const viewer = String(req.query.viewer || '');
+    const viewer = String(req.body?.viewer || '');
     const polls = db.prepare('SELECT * FROM polls WHERE room_name = ? ORDER BY created_at ASC').all(roomName).map(p => pollView(p, viewer));
 
     res.json({ messages, files, polls, disappearing });
 });
 
-// Turns disappearing chat on or off for the room. Same check as joining.
+// Turns disappearing chat on or off for the room
 app.post('/api/rooms/:roomName/settings', (req, res) => {
     const roomName = cleanRoomName(req.params.roomName);
-    const room = db.prepare('SELECT * FROM rooms WHERE name = ?').get(roomName);
-    if (!room) {
-        return res.status(404).json({ error: 'Room not found' });
-    }
-    if (room.password_hash && hashPassword(String(req.body?.password || '')) !== room.password_hash) {
-        return res.status(401).json({ error: 'Incorrect Password' });
-    }
+    if (!requireRoom(req, res, roomName)) return;
     if (typeof req.body?.disappearing !== 'boolean') {
         return res.status(400).json({ error: 'disappearing must be true or false' });
     }
@@ -414,6 +443,7 @@ app.post('/api/rooms/:roomName/settings', (req, res) => {
 // Starts a poll: a question, 2 to 10 options, single or multiple choice, with or without names
 app.post('/api/rooms/:roomName/polls', (req, res) => {
     const roomName = cleanRoomName(req.params.roomName);
+    if (!requireRoom(req, res, roomName)) return;
     const { creator, question, options, multi, showNames } = req.body || {};
     const cleanQuestion = String(question || '').trim().slice(0, POLL_MAX_TEXT);
     const cleanOptions = Array.isArray(options)
@@ -442,7 +472,7 @@ app.post('/api/rooms/:roomName/polls', (req, res) => {
 // Votes, or changes a vote. An empty choice list takes the vote back.
 app.post('/api/polls/:pollId/vote', (req, res) => {
     const poll = db.prepare('SELECT * FROM polls WHERE id = ?').get(req.params.pollId);
-    if (!poll) {
+    if (!poll || !roomForKey(poll.room_name, req.body?.roomKey)) {
         return res.status(404).json({ error: 'Poll not found' });
     }
     if (poll.closed) {
@@ -471,7 +501,7 @@ app.post('/api/polls/:pollId/vote', (req, res) => {
 // Ends a poll; only the person who started it (by name)
 app.post('/api/polls/:pollId/close', (req, res) => {
     const poll = db.prepare('SELECT * FROM polls WHERE id = ?').get(req.params.pollId);
-    if (!poll) {
+    if (!poll || !roomForKey(poll.room_name, req.body?.roomKey)) {
         return res.status(404).json({ error: 'Poll not found' });
     }
     if (String(req.body?.creator || '') !== poll.creator) {
@@ -483,7 +513,8 @@ app.post('/api/polls/:pollId/close', (req, res) => {
 
 // Save a chat message
 app.post('/api/rooms/:roomName/chat', (req, res) => {
-    const roomName = req.params.roomName.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '');
+    const roomName = cleanRoomName(req.params.roomName);
+    if (!requireRoom(req, res, roomName)) return;
     const { sender } = req.body;
     // Leading spaces stay (pasted code); blank lines around the message go. Capped so the
     // message still fits in one reliable LiveKit data packet.
@@ -507,9 +538,19 @@ app.post('/api/rooms/:roomName/chat', (req, res) => {
     res.json({ id, room_name: roomName, sender: sender || 'Attendee', text, created_at: now });
 });
 
-// Upload a file (200MB limit)
+// Upload a file (200MB limit). The room key is a form field that comes before the file, so it is
+// checked before anything is written to disk.
+const roomUpload = multer({
+    dest: uploadDir,
+    limits: { fileSize: 200 * 1024 * 1024, fields: 10 },
+    fileFilter(req, file, cb) {
+        req.roomKeyValid = !!roomForKey(cleanRoomName(req.params.roomName), req.body?.roomKey);
+        cb(null, req.roomKeyValid);
+    }
+}).single('file');
+
 app.post('/api/rooms/:roomName/upload', (req, res) => {
-    upload.single('file')(req, res, (err) => {
+    roomUpload(req, res, (err) => {
         if (err instanceof multer.MulterError) {
             if (err.code === 'LIMIT_FILE_SIZE') {
                 return res.status(413).json({ error: 'File exceeds 200MB limit' });
@@ -519,11 +560,15 @@ app.post('/api/rooms/:roomName/upload', (req, res) => {
             return res.status(500).json({ error: 'Upload failed' });
         }
 
+        if (req.roomKeyValid === false || !roomForKey(cleanRoomName(req.params.roomName), req.body?.roomKey)) {
+            if (req.file) fs.unlink(req.file.path, () => {});
+            return res.status(401).json({ error: 'ROOM_KEY_INVALID' });
+        }
         if (!req.file) {
             return res.status(400).json({ error: 'No file provided' });
         }
 
-        const roomName = req.params.roomName.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '');
+        const roomName = cleanRoomName(req.params.roomName);
         const sender = req.body.sender || 'Attendee';
         const now = Date.now();
         const id = crypto.randomUUID();
@@ -549,7 +594,9 @@ app.post('/api/rooms/:roomName/upload', (req, res) => {
     });
 });
 
-// Download file endpoint
+// Download file endpoint. Images and download links load it directly, so it cannot carry the
+// room key; the file id (a random UUID) is the capability. Ids are only handed out to people in
+// the room: through the keyed sync and upload endpoints and the room's own LiveKit messages.
 app.get('/api/files/:fileId', (req, res) => {
     const file = db.prepare('SELECT * FROM files WHERE id = ?').get(req.params.fileId);
     if (!file) {

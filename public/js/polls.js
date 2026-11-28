@@ -135,11 +135,11 @@ async function onPollClick(e, pollId) {
         }
         // Single choice votes right away; picking the same option again takes the vote back
         const choices = poll.mine?.[0] === i ? [] : [i];
-        await send(`/api/polls/${encodeURIComponent(pollId)}/vote`, { voter: myName(), choices });
+        await send(`/api/polls/${encodeURIComponent(pollId)}/vote`, { roomKey: AppState.roomKey, voter: myName(), choices });
     } else if (target.dataset.action === 'vote') {
-        await send(`/api/polls/${encodeURIComponent(pollId)}/vote`, { voter: myName(), choices: [...entry.draft] });
+        await send(`/api/polls/${encodeURIComponent(pollId)}/vote`, { roomKey: AppState.roomKey, voter: myName(), choices: [...entry.draft] });
     } else if (target.dataset.action === 'close') {
-        await send(`/api/polls/${encodeURIComponent(pollId)}/close`, { creator: myName() });
+        await send(`/api/polls/${encodeURIComponent(pollId)}/close`, { roomKey: AppState.roomKey, creator: myName() });
     }
 }
 
@@ -283,6 +283,7 @@ async function submitPoll(e) {
     submit.disabled = true;
     try {
         const res = await postJson(`/api/rooms/${encodeURIComponent(AppState.activeRoom.name)}/polls`, {
+            roomKey: AppState.roomKey,
             creator: myName(),
             question,
             options,

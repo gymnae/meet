@@ -6,7 +6,7 @@
 
 ## What it does
 
-- **Instant rooms** with optional passwords, invite links and QR codes
+- **Instant rooms** with optional passwords (they protect the call and the chat, files and polls), invite links and QR codes
 - **Audience links** for talks: listen-only, invisible to the room, room name hidden. On phones it keeps the screen awake and reconnects by itself
 - **Backgrounds that look good:** soft-edged blur with no halo, pixel-art and smooth backdrops, your own photos, GIFs and videos. Uses the platform's own blur where there is one, otherwise GPU segmentation that steps down on slower devices. On by default
 - **Streamer mode:** your screen with you cut out in the corner, sent as one picture

@@ -47,6 +47,9 @@ export const AppState = {
     // and the audience id for listen-only links.
     roomName: '',
     roomPassword: '',
+    // Proves to this server that we passed the room's password check; every chat, file, poll and
+    // settings call sends it. Listeners on an audience link have none.
+    roomKey: '',
     audienceId: null,
     audienceMode: false,
     // Chat and files vanish after 1 / 10 minutes; otherwise they stay until everyone has left

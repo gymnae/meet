@@ -203,6 +203,7 @@ async function initiateCall() {
             // replaceState fires no hashchange, so the reload-on-new-invite handler stays out of it.
             history.replaceState(null, '', `#${encodeURIComponent(roomName)}`);
             AppState.roomName = roomName;
+            AppState.roomKey = connectionInfo.roomKey || '';
             // Only a protected room's password belongs in the links people share.
             AppState.roomPassword = connectionInfo.protected ? password : '';
             setDisappearing(!!connectionInfo.disappearing);
