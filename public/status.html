@@ -97,7 +97,7 @@
                 .then(r => r.json())
                 .then(s => {
                     set('statCurrentUsers', s.currentUsers);
-                    set('statActiveChannels', s.activeChannels.length);
+                    set('statActiveChannels', s.activeChannels);
                     set('statTotalChannels', s.totalChannels);
                     set('statTotalUsers', s.totalUsers);
                 })
