@@ -192,6 +192,13 @@ function cleanRoomName(name) {
     return String(name || '').trim().toLowerCase().replace(/[^a-z0-9-_]/g, '');
 }
 
+// Other apps share this LiveKit server and own these room name prefixes (the babyphone uses
+// "bp-…"). schnackn never hands out tokens for their rooms, so it cannot be used to enter them.
+const RESERVED_ROOM_PREFIXES = ['bp-'];
+function isReservedRoom(name) {
+    return RESERVED_ROOM_PREFIXES.some(prefix => name.startsWith(prefix));
+}
+
 // Disappearing rooms: chat lasts 1 minute, files 10 minutes.
 const CHAT_TTL_MS = 60 * 1000;
 const FILE_TTL_MS = 10 * 60 * 1000;
@@ -323,6 +330,9 @@ app.post('/api/token', async (req, res) => {
         }
 
         const cleanRoom = cleanRoomName(roomName);
+        if (!cleanRoom || isReservedRoom(cleanRoom)) {
+            return res.status(400).json({ error: 'Room name not available' });
+        }
         const now = Date.now();
 
         const existingRoom = db.prepare('SELECT * FROM rooms WHERE name = ?').get(cleanRoom);
@@ -691,21 +701,20 @@ setInterval(async () => {
     }
 }, 10000);
 
-// Status dashboard endpoint
+// Status dashboard endpoint. Public, so it shares counts only: never room names, and only
+// schnackn's own rooms count (other apps on the same LiveKit server are not its business).
 app.get('/api/status', async (req, res) => {
     const totalChannels = db.prepare('SELECT COUNT(*) AS c FROM channels_alltime').get().c;
     const totalUsers = db.prepare('SELECT COUNT(*) AS c FROM users_alltime').get().c;
-
-    // All known channels from the database (rooms table = currently known)
-    const knownChannels = db.prepare('SELECT name, created_at, updated_at FROM rooms ORDER BY name ASC').all();
+    const ownRooms = new Set(db.prepare('SELECT name FROM rooms').all().map(r => r.name));
 
     let currentUsers = 0;
-    const activeChannelsSet = new Set();
+    let activeChannels = 0;
     try {
-        const liveRooms = await roomService.listRooms([]);
+        const liveRooms = await roomService.listRooms();
         for (const room of liveRooms) {
-            if (room.numParticipants > 0) {
-                activeChannelsSet.add(room.name);
+            if (room.numParticipants > 0 && ownRooms.has(room.name)) {
+                activeChannels += 1;
                 currentUsers += room.numParticipants;
             }
         }
@@ -713,18 +722,7 @@ app.get('/api/status', async (req, res) => {
         console.error('[Status] LiveKit unreachable:', err.message);
     }
 
-    const activeChannels = [...activeChannelsSet].sort().map(name => ({ name }));
-    const idleChannels = knownChannels
-        .map(r => r.name)
-        .filter(name => !activeChannelsSet.has(name));
-
-    res.json({
-        currentUsers,
-        activeChannels,
-        idleChannels,
-        totalChannels,
-        totalUsers
-    });
+    res.json({ currentUsers, activeChannels, totalChannels, totalUsers });
 });
 
 server.listen(PORT, () => {
