@@ -233,7 +233,7 @@ export function toggleChat() {
 export async function syncRoomTransmissions(roomName) {
     try {
         const viewer = localStorage.getItem('portal_username') || '';
-        const res = await fetch(`/api/rooms/${encodeURIComponent(roomName)}/sync?viewer=${encodeURIComponent(viewer)}`);
+        const res = await postJson(`/api/rooms/${encodeURIComponent(roomName)}/sync`, { roomKey: AppState.roomKey, viewer });
         if (!res.ok) return;
         const data = await res.json();
 
@@ -277,7 +277,7 @@ export async function toggleDisappearing() {
     try {
         const res = await postJson(`/api/rooms/${encodeURIComponent(AppState.activeRoom.name)}/settings`, {
             disappearing: on,
-            password: AppState.roomPassword
+            roomKey: AppState.roomKey
         });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         setDisappearing(on, 'You');
@@ -316,7 +316,7 @@ export async function handleChatSubmit(e) {
     fitInput(input);
 
     try {
-        const res = await postJson(`/api/rooms/${encodeURIComponent(roomName)}/chat`, { sender, text });
+        const res = await postJson(`/api/rooms/${encodeURIComponent(roomName)}/chat`, { roomKey: AppState.roomKey, sender, text });
         const savedMsg = await res.json();
 
         renderMessage(savedMsg, true);
@@ -340,9 +340,11 @@ export function handleFileUpload(e) {
     const roomName = AppState.activeRoom.name;
     const sender = localStorage.getItem('portal_username') || 'You';
 
+    // The room key goes first: the server checks it before it accepts the file.
     const formData = new FormData();
-    formData.append('file', file);
+    formData.append('roomKey', AppState.roomKey);
     formData.append('sender', sender);
+    formData.append('file', file);
 
     const progressContainer = document.getElementById('uploadProgressBar');
     const progressFill = document.getElementById('uploadProgressFill');
